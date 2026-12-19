@@ -1,3 +1,5 @@
+import { Encoder, Profile } from '@garmin/fitsdk';
+import { zipSync } from 'fflate';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { mkdtemp, readFile } from 'node:fs/promises';
@@ -48,6 +50,7 @@ const CASES: Record<string, { args: Record<string, unknown>; url: string }> = {
     url: '/activitylist-service/activities/search/activities?limit=20&startDate=2026-10-01&activityType=running&excludedActivitySubType=treadmill_running&excludedActivitySubType=track_running',
   },
   garmin_get_activity: { args: { activityId: 12345 }, url: '/activity-service/activity/12345' },
+  garmin_get_activity_laps: { args: { activityId: '12345' }, url: '/download-service/files/activity/12345' },
   garmin_get_activity_workouts: { args: { activityId: '12345' }, url: '/activity-service/activity/12345/workouts' },
   garmin_download_activity_file: { args: { activityId: 12345 }, url: '/download-service/files/activity/12345' },
   garmin_get_daily_summary: { args: { calendarDate: '2026-10-20' }, url: '/usersummary-service/usersummary/daily?calendarDate=2026-10-20' },
@@ -134,8 +137,9 @@ function textOf(result: { content?: unknown }): string {
 }
 
 describe('tool registry', () => {
-  it('covers every endpoint of the Personal API spec exactly once', () => {
-    expect(allTools.map((t) => t.endpoint).sort()).toEqual([...SPEC_ENDPOINTS].sort());
+  it('covers every endpoint of the Personal API spec, with an additional FIT-derived lap tool', () => {
+    expect(allTools.filter((t) => t.name !== 'garmin_get_activity_laps').map((t) => t.endpoint).sort()).toEqual([...SPEC_ENDPOINTS].sort());
+    expect(allTools.find((t) => t.name === 'garmin_get_activity_laps')?.endpoint).toBe('GET /download-service/files/activity/{activityId}');
     expect(new Set(allTools.map((t) => t.name)).size).toBe(allTools.length);
   });
 
@@ -147,7 +151,7 @@ describe('tool registry', () => {
     const { client } = await connect(() => json({}));
     const { tools } = await client.listTools();
 
-    expect(tools).toHaveLength(26);
+    expect(tools).toHaveLength(27);
     for (const tool of tools) {
       expect(tool.name).toMatch(/^garmin_[a-z0-9_]+$/);
       expect(tool.description?.length ?? 0).toBeGreaterThan(80);
@@ -190,7 +194,9 @@ describe('tool calls', () => {
       const { client, garmin } = await connect(() =>
         name === 'garmin_download_activity_file'
           ? new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'application/zip' } })
-          : json({ ok: name }),
+          : name === 'garmin_get_activity_laps'
+            ? fitResponse(makeLapFit())
+            : json({ ok: name }),
       );
 
       const result = await client.callTool({ name, arguments: args });
@@ -261,6 +267,84 @@ describe('validation before calling Garmin', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toMatch(/YYYY-MM-DD/);
     expect(garmin.calls).toHaveLength(0);
+  });
+});
+
+/** Synthetic activity: no user data or GPS coordinates in this fixture. */
+function makeLapFit(): Uint8Array {
+  const encoder = new Encoder();
+  encoder.onMesg(Profile.MesgNum.LAP, {
+    messageIndex: 0, totalDistance: 2000, totalTimerTime: 450, totalElapsedTime: 455,
+    enhancedAvgSpeed: 4.444, enhancedMaxSpeed: 5, avgHeartRate: 175, maxHeartRate: 189,
+    avgPower: 300, lapTrigger: 'manual', sport: 'running',
+  });
+  encoder.onMesg(Profile.MesgNum.LAP, {
+    messageIndex: 1, totalDistance: 200, totalTimerTime: 100, totalElapsedTime: 110,
+    lapTrigger: 'manual',
+  });
+  encoder.onMesg(Profile.MesgNum.LAP, { messageIndex: 2, totalDistance: 0, totalTimerTime: 0 });
+  return encoder.close();
+}
+
+function fitResponse(bytes: Uint8Array) {
+  return new Response(new Uint8Array(bytes), { headers: { 'content-type': 'application/octet-stream' } });
+}
+
+describe('garmin_get_activity_laps', () => {
+  for (const format of ['FIT', 'ZIP'] as const) {
+    it(`decodes recorded manual laps from ${format}, without inventing kilometre splits`, async () => {
+      const fit = makeLapFit();
+      const bytes = format === 'ZIP' ? zipSync({ 'activity.FIT': fit, 'notes.txt': new Uint8Array([1]) }) : fit;
+      const { client, garmin } = await connect(() => fitResponse(bytes));
+      const result = await client.callTool({ name: 'garmin_get_activity_laps', arguments: { activityId: '12345' } });
+      expect(result.isError ?? false).toBe(false);
+      const data = JSON.parse(textOf(result));
+      expect(data).toMatchObject({ activityId: '12345', lapCount: 3 });
+      expect(data.laps[0]).toMatchObject({
+        lapNumber: 1, distanceMeters: 2000, timerSeconds: 450, elapsedSeconds: 455,
+        averageSpeedMps: 4.444, averageSpeedKmh: 15.998, maxSpeedKmh: 18,
+        averageHeartRateBpm: 175, maxHeartRateBpm: 189, averagePowerWatts: 300,
+        paceSecondsPerKm: 225.02, averageSpeedSource: 'recorded', lapTrigger: 'manual',
+      });
+      expect(data.laps[1]).toMatchObject({
+        lapNumber: 2, distanceMeters: 200, averageSpeedMps: 2, averageSpeedKmh: 7.2,
+        paceSecondsPerKm: 500, averageSpeedSource: 'distance / timer', averageHeartRateBpm: null,
+      });
+      expect(data.laps[2]).toMatchObject({ lapNumber: 3, timerSeconds: 0, averageSpeedKmh: null, paceSecondsPerKm: null });
+      expect(garmin.dataCalls()[0]?.url).toBe(`${BASE_URL}/download-service/files/activity/12345`);
+    });
+  }
+
+  it('reports no recorded laps for a valid FIT with no lap messages', async () => {
+    const encoder = new Encoder();
+    encoder.onMesg(Profile.MesgNum.RECORD, { distance: 100 });
+    const { client } = await connect(() => fitResponse(encoder.close()));
+    const result = await client.callTool({ name: 'garmin_get_activity_laps', arguments: { activityId: 7 } });
+    expect(JSON.parse(textOf(result))).toMatchObject({ noData: true, lapCount: 0, laps: [] });
+  });
+
+  it('rejects invalid or damaged FIT files instead of returning partial data', async () => {
+    const fit = makeLapFit();
+    fit[fit.length - 1] ^= 1;
+    const { client } = await connect(() => fitResponse(fit));
+    const result = await client.callTool({ name: 'garmin_get_activity_laps', arguments: { activityId: 7 } });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/integrity check/);
+  });
+
+  it('rejects ambiguous ZIP archives containing multiple FIT files', async () => {
+    const fit = makeLapFit();
+    const { client } = await connect(() => fitResponse(zipSync({ 'a.fit': fit, 'b.fit': fit })));
+    const result = await client.callTool({ name: 'garmin_get_activity_laps', arguments: { activityId: 7 } });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/multiple FIT files/);
+  });
+
+  it('rejects ZIP files without FIT data', async () => {
+    const { client } = await connect(() => fitResponse(zipSync({ 'notes.txt': new Uint8Array([1]) })));
+    const result = await client.callTool({ name: 'garmin_get_activity_laps', arguments: { activityId: 7 } });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/no FIT file/);
   });
 });
 

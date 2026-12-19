@@ -4,7 +4,7 @@ Guidance for coding agents (Claude Code, Codex, Cursor, …) and humans working 
 
 ## What this is
 
-An MCP server that wraps the official **Garmin Connect Personal API** (released Oct 2026). Each of its 26 GET endpoints is one read-only MCP tool. The server runs in two modes:
+An MCP server that wraps the official **Garmin Connect Personal API** (released Oct 2026). Each of its 26 GET endpoints is wrapped by one read-only MCP tool. A 27th tool, `garmin_get_activity_laps`, decodes the original FIT activity file using the official Garmin FIT SDK and reuses the download endpoint. The server runs in two modes:
 
 - **stdio** ([`src/stdio.ts`](src/stdio.ts)), for local desktop clients.
 - **HTTP** ([`src/http.ts`](src/http.ts) → [`api/mcp.ts`](api/mcp.ts) on Vercel), behind a bearer token.
@@ -100,7 +100,7 @@ When Garmin adds or changes an endpoint:
    - `validate`: use `checkRange(start, end, maxDays)` when the spec documents a maximum span.
    - `request(args, ctx)`: build the path with `seg()` for path params. Query values that are `undefined` or `null` are dropped automatically, and arrays are repeated. Use `ctx.today()` if a default date is unavoidable.
 2. If it is a new area file, add it to `allTools` in `src/tools/index.ts`.
-3. Update `test/tools.test.ts`: add the endpoint to `SPEC_ENDPOINTS` and a sample to `CASES`. The tests fail until both are present. Then update the tool count (26) in the tests and the README.
+3. Update `test/tools.test.ts`: add the endpoint to `SPEC_ENDPOINTS` and a sample to `CASES`. The tests fail until both are present. Then update the tool count (27) in the tests and the README.
 4. Add the tool name to the **Tools** table in `README.md` (a test checks every tool is listed). Keep the README short: details belong in the tool description, and hosting or troubleshooting notes go in `docs/deployment.md`.
 
 ### Description style guide

@@ -10,7 +10,7 @@ import { profileTools } from './profile.js';
 import { sleepTools } from './sleep.js';
 import { womensHealthTools } from './womens-health.js';
 
-/** Every Garmin Connect Personal API endpoint, one tool each. */
+/** Every Garmin Connect Personal API endpoint plus the FIT-derived lap tool. */
 export const allTools: GarminTool[] = [
   ...profileTools,
   ...activityTools,

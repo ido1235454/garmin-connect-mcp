@@ -20,6 +20,7 @@ const checks: [name: string, args: Args | ((activityId: number) => Args)][] = [
   ['garmin_get_user_settings', {}],
   ['garmin_search_activities', { limit: 3 }],
   ['garmin_get_activity', (id) => ({ activityId: id })],
+  ['garmin_get_activity_laps', (id) => ({ activityId: id })],
   ['garmin_get_activity_workouts', (id) => ({ activityId: id })],
   ['garmin_download_activity_file', (id) => ({ activityId: id })],
   ['garmin_get_daily_summary', { calendarDate: today }],

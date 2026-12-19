@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { toBase64 } from '../encoding.js';
 import { FileTooLargeError, seg } from '../garmin/client.js';
-import { customTool, jsonTool } from './define.js';
+import { decodeActivityLaps, MAX_LAP_DOWNLOAD_BYTES } from '../garmin/laps.js';
+import { customTool, jsonResult, jsonTool } from './define.js';
 import { activityId, checkRange, date, integer } from './schemas.js';
 
 /** Base64 inflates ~33%; keep inline downloads well under Vercel's 4.5 MB response limit. */
@@ -16,7 +17,7 @@ export const searchActivities = jsonTool({
     'Returns an array of activity summaries with: activityId, activityName, description, startTimeLocal/startTimeGMT, activityType, eventType,',
     'distance (meters), duration / movingDuration / elapsedDuration (seconds), elevationGain/Loss (meters), averageSpeed/maxSpeed (m/s),',
     'calories, averageHR/maxHR (bpm), cadence, power, training effect and more.',
-    'Use this first to find activity IDs, then call garmin_get_activity for splits and full detail, or garmin_download_activity_file for the original FIT file.',
+    'Use this first to find activity IDs, then call garmin_get_activity for summary details or garmin_get_activity_laps for every recorded lap (including manual laps and intervals).',
     'All filters are optional and combined with AND. Paginate with `start` and `limit`.',
   ].join(' '),
   inputSchema: z.object({
@@ -97,8 +98,8 @@ export const getActivity = jsonTool({
   description: [
     'Get the full detail of one activity: name, type, event type, time zone, device and metadata, the summary',
     '(distance m, duration s, speeds m/s, heart rate, power, cadence, calories, training effect, elevation),',
-    'split/lap summaries, and dive or multisport info when relevant.',
-    'Get the activityId from garmin_search_activities. Does not include per-second samples; use garmin_download_activity_file for the raw FIT data.',
+    'aggregate split summaries and dive or multisport info when relevant. These are NOT individual lap records.',
+    'Get the activityId from garmin_search_activities. For individual laps, lap pace, speed or intervals, use garmin_get_activity_laps; for per-second samples, use garmin_download_activity_file.',
   ].join(' '),
   inputSchema: z.object({ activityId }),
   request: ({ activityId }) => ({ path: `/activity-service/activity/${seg(activityId)}` }),
@@ -115,6 +116,35 @@ export const getActivityWorkouts = jsonTool({
   request: ({ activityId }) => ({ path: `/activity-service/activity/${seg(activityId)}/workouts` }),
 });
 
+export const getActivityLaps = customTool({
+  name: 'garmin_get_activity_laps',
+  title: 'Get individual activity laps',
+  endpoint: 'GET /download-service/files/activity/{activityId}',
+  description: [
+    'Read every recorded Lap (manual laps, auto-laps, intervals and recovery laps) from the original Garmin FIT file in recording order.',
+    'Returns activityId, lapCount and laps with lapNumber (1-based), distanceMeters, timerSeconds (excluding pauses), elapsedSeconds (including pauses),',
+    'recorded average/max speeds in m/s and km/h, paceSecondsPerKm, heart rate (bpm), cadence (cycles/min), power (W), ascent/descent (m), and lap trigger when recorded.',
+    'Average speed falls back to distance / timer time when missing; unavailable metrics are null. No artificial kilometre splits are generated.',
+    'Use garmin_search_activities for the activityId. Prefer this tool over garmin_get_activity when asked about a specific lap or interval.',
+    'Original FIT/ZIP downloads are capped at 10 MB and expanded FIT data at 16 MB. Some activities do not contain laps.',
+  ].join(' '),
+  inputSchema: z.object({ activityId }),
+  run: async ({ activityId: id }, ctx) => {
+    const file = await ctx.client.getBinary(`/download-service/files/activity/${seg(id)}`, { maxBytes: MAX_LAP_DOWNLOAD_BYTES });
+    const laps = decodeActivityLaps(file.bytes);
+    return jsonResult({
+      noData: false,
+      data: {
+        activityId: id,
+        source: 'original FIT lap messages',
+        lapCount: laps.length,
+        laps,
+        ...(laps.length === 0 ? { noData: true, message: 'The original FIT file contains no recorded lap messages.' } : {}),
+      },
+    });
+  },
+});
+
 export const downloadActivityFile = customTool({
   name: 'garmin_download_activity_file',
   title: 'Download original activity file (FIT)',
@@ -124,7 +154,7 @@ export const downloadActivityFile = customTool({
     '(GPS track, heart rate, power, cadence…).',
     'When running locally with GARMIN_DOWNLOAD_DIR set, the file is saved there and the path is returned.',
     `Otherwise the file is returned inline as a base64 embedded resource, up to ${MAX_INLINE_DOWNLOAD_BYTES / 1024 / 1024} MB.`,
-    'For summaries, splits or metrics, prefer garmin_get_activity: it is much smaller.',
+    'For activity summaries use garmin_get_activity; for individual recorded laps use garmin_get_activity_laps instead of downloading the file yourself.',
   ].join(' '),
   inputSchema: z.object({ activityId }),
   run: async ({ activityId: id }, ctx) => {
@@ -187,4 +217,4 @@ export function safeFilename(name: string | undefined, fallback: string): string
   return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : fallback;
 }
 
-export const activityTools = [searchActivities, getActivity, getActivityWorkouts, downloadActivityFile];
+export const activityTools = [searchActivities, getActivity, getActivityLaps, getActivityWorkouts, downloadActivityFile];
