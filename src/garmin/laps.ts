@@ -1,5 +1,5 @@
 import { Decoder, Stream, type LapMesg } from '@garmin/fitsdk';
-import { unzipSync } from 'fflate/browser';
+import { unzipSync } from 'fflate';
 
 /** Bound both the downloaded archive and its expanded FIT data. */
 export const MAX_LAP_DOWNLOAD_BYTES = 10 * 1024 * 1024;
